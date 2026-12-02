@@ -8,6 +8,7 @@ import (
 	"github.com/safe-research/safenet-arbitration-bot/internal/checks"
 	"github.com/safe-research/safenet-arbitration-bot/internal/erc20"
 	"github.com/safe-research/safenet-arbitration-bot/internal/ethrpc"
+	"github.com/safe-research/safenet-arbitration-bot/internal/proxy"
 )
 
 // accountReport is the JSON output of `arbot account`.
@@ -24,6 +25,9 @@ type accountReport struct {
 	// Nonce is the account's nonce: the number of transactions that it sent, or of
 	// contracts that it created if it is a contract.
 	Nonce uint64 `json:"nonce"`
+	// Proxy is what the account's ERC-1967 slots and code say about the
+	// implementations that it delegates to, or nil if they say nothing.
+	Proxy *proxy.Proxy `json:"proxy"`
 	// ERC20 is what the account returns as an ERC-20 token, with the Safe's balance
 	// of it, or nil if it doesn't answer as one.
 	ERC20 *tokenReport `json:"erc20"`
@@ -63,6 +67,13 @@ func accountCommand(ctx context.Context, e *env, args []string) error {
 		fmt.Fprintf(out, "size, as arbot calls shows the accounts that a Safe calls, with whether it is the Safe itself and the\n")
 		fmt.Fprintf(out, "contract of a § 2.1 Safe version that it is, if any, its balance of the native currency in wei, and\n")
 		fmt.Fprintf(out, "its nonce.\n\n")
+		fmt.Fprintf(out, "It also shows the implementations that the account delegates its calls to, as a proxy keeps them:\n")
+		fmt.Fprintf(out, "the addresses in its ERC-1967 implementation slot, and returned by implementation() of the beacon in\n")
+		fmt.Fprintf(out, "its ERC-1967 beacon slot, and embedded in its code if it is an EIP-1167 or ERC-7511 minimal proxy or\n")
+		fmt.Fprintf(out, "has an EIP-7702 delegation, each with its code hash and size, and its ERC-1967 admin. They are\n")
+		fmt.Fprintf(out, "what the slots and code hold, which a contract's code need not use, and a proxy of another kind, such\n")
+		fmt.Fprintf(out, "as a Safe proxy, whose singleton arbot safe shows, keeps its implementation elsewhere. Look up an\n")
+		fmt.Fprintf(out, "implementation's functions and source with arbot signatures and arbot contract-source.\n\n")
 		fmt.Fprintf(out, "If the account answers balanceOf(address), and decimals() or else allowance(address,address), which\n")
 		fmt.Fprintf(out, "an ERC-721 token doesn't have, as an ERC-20 token does, it also shows the name, symbol, decimals, and\n")
 		fmt.Fprintf(out, "total supply that it returns, and the Safe's balance of it in its smallest unit, and with -spender,\n")
@@ -106,6 +117,13 @@ func accountCommand(ctx context.Context, e *env, args []string) error {
 	if report.Nonce, err = safe.eth.GetTransactionCount(ctx, address, block); err != nil {
 		return fmt.Errorf("reading the nonce of %s at block %d: %w", address, block, err)
 	}
+	code, err := safe.eth.GetCode(ctx, address, block)
+	if err != nil {
+		return fmt.Errorf("reading the code of %s at block %d: %w", address, block, err)
+	}
+	if report.Proxy, err = proxy.Read(ctx, safe.eth, address, code, block); err != nil {
+		return err
+	}
 	if report.CodeSize > 0 {
 		token, err := erc20.Read(ctx, safe.eth, address, safe.Safe, block)
 		if err != nil {
@@ -144,6 +162,9 @@ func accountCommand(ctx context.Context, e *env, args []string) error {
 	}
 	fmt.Fprintf(e.stdout, "  Balance   %s wei\n", report.Balance)
 	fmt.Fprintf(e.stdout, "  Nonce     %d\n", report.Nonce)
+	if p := report.Proxy; p != nil {
+		writeProxy(e, p)
+	}
 	if t := report.ERC20; t != nil {
 		fmt.Fprintf(e.stdout, "\nERC-20 token\n")
 		fmt.Fprintf(e.stdout, "  Name          %q\n", t.Name)
@@ -164,4 +185,29 @@ func accountCommand(ctx context.Context, e *env, args []string) error {
 		}
 	}
 	return nil
+}
+
+// writeProxy prints the implementations of a proxy.
+func writeProxy(e *env, p *proxy.Proxy) {
+	fmt.Fprintf(e.stdout, "\nProxy\n")
+	fmt.Fprintf(e.stdout, "  ERC-1967 implementation slot  %s\n", p.Slots.Implementation)
+	fmt.Fprintf(e.stdout, "  ERC-1967 beacon slot          %s\n", p.Slots.Beacon)
+	fmt.Fprintf(e.stdout, "  ERC-1967 admin slot           %s\n", p.Slots.Admin)
+	if len(p.Implementations) == 0 {
+		fmt.Fprintf(e.stdout, "  Implementations  none\n")
+	}
+	for _, impl := range p.Implementations {
+		fmt.Fprintf(e.stdout, "  Implementation (%s)", impl.Kind)
+		if impl.Beacon != nil {
+			fmt.Fprintf(e.stdout, " of beacon %s", impl.Beacon)
+		}
+		switch {
+		case impl.Address == nil:
+			fmt.Fprintf(e.stdout, "  unknown: %s\n", impl.Error)
+		case *impl.CodeSize == 0:
+			fmt.Fprintf(e.stdout, "  %s, no code\n", impl.Address)
+		default:
+			fmt.Fprintf(e.stdout, "  %s, %d bytes, hash %s\n", impl.Address, *impl.CodeSize, impl.CodeHash)
+		}
+	}
 }

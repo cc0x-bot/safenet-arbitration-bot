@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/safe-research/safenet-arbitration-bot/internal/ethrpc"
+	"github.com/safe-research/safenet-arbitration-bot/internal/keccak256"
+	"github.com/safe-research/safenet-arbitration-bot/internal/proxy"
 	"github.com/safe-research/safenet-arbitration-bot/internal/solabi"
 )
 
@@ -234,6 +236,50 @@ func TestAccount(t *testing.T) {
 	code, _, stderr = runArbot(t, "-config", config, "account", "-block", "201", "-request-file", request, stateToken.String())
 	if code != 2 || !strings.Contains(stderr, "-block 201 is after the request's Safe block 200") {
 		t.Errorf("account -block 201: got status %d, stderr %q; want a usage error", code, stderr)
+	}
+}
+
+// TestAccountProxy runs `arbot account` on an ERC-1967 proxy of the token, and
+// on an account that is no proxy.
+func TestAccountProxy(t *testing.T) {
+	account := ethrpc.Address{0: 0x9e, 19: 1}
+	var implementation ethrpc.Hash
+	copy(implementation[12:], stateToken[:])
+	node := &stateNode{blocks: map[uint64]map[ethrpc.Address]stateAccount{
+		200: {
+			account:    {code: ethrpc.Bytes{0x60, 0x01}, storage: map[ethrpc.Hash]ethrpc.Hash{proxy.ImplementationSlot: implementation}},
+			stateToken: {code: ethrpc.Bytes{0x60, 0x00, 0x60, 0x00}},
+		},
+	}}
+	config, request := stateFiles(t, node.serve(t))
+
+	code, stdout, stderr := runArbot(t, "-config", config, "account", "-json", "-request-file", request, account.String())
+	if code != 0 {
+		t.Fatalf("account -json of a proxy: got status %d, stderr %q", code, stderr)
+	}
+	var got struct {
+		Proxy json.RawMessage `json:"proxy"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+		t.Fatal(err)
+	}
+	zero := (ethrpc.Hash{}).String()
+	want := fmt.Sprintf(`{"slots":{"implementation":%q,"beacon":%q,"admin":%q},"admin":null,`+
+		`"implementations":[{"kind":"erc1967","address":%q,"codeHash":%q,"codeSize":4}]}`,
+		implementation, zero, zero, strings.ToLower(stateToken.String()), ethrpc.Hash(keccak256.Hash([]byte{0x60, 0x00, 0x60, 0x00})))
+	if compactJSON(got.Proxy) != want {
+		t.Errorf("account -json of a proxy: got proxy %s, want %s", got.Proxy, want)
+	}
+
+	code, stdout, stderr = runArbot(t, "-config", config, "account", "-request-file", request, account.String())
+	if code != 0 {
+		t.Fatalf("account of a proxy: got status %d, stderr %q", code, stderr)
+	}
+	matchLines(t, "account of a proxy", []byte(stdout), `^Proxy$`, `^  Implementation \(erc1967\)  `+stateToken.String()+`, 4 bytes, hash 0x[0-9a-f]{64}$`)
+
+	code, stdout, stderr = runArbot(t, "-config", config, "account", "-json", "-request-file", request, stateToken.String())
+	if code != 0 || !strings.Contains(stdout, `"proxy": null`) {
+		t.Errorf("account -json of an account that is no proxy: got status %d, stderr %q, and %s, want no proxy", code, stderr, stdout)
 	}
 }
 
