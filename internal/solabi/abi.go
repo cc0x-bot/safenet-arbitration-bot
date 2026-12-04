@@ -23,6 +23,8 @@ type ABIEntry struct {
 
 // ABIParam is a parameter of an ABIEntry.
 type ABIParam struct {
+	// Name is the parameter's name, which is empty if it has none.
+	Name string `json:"name"`
 	// Type is the parameter's canonical type, such as "uint256" or "address[]",
 	// where a tuple is "tuple", with array suffixes if it is an array of tuples.
 	Type string `json:"type"`
@@ -78,6 +80,13 @@ func tupleType(params []ABIParam) (string, error) {
 		types[i] = t
 	}
 	return "(" + strings.Join(types, ",") + ")", nil
+}
+
+// CanonicalType returns the canonical type of the parameter, such as "uint256"
+// or "(address,uint256)[]" for an array of tuples, as Signature spells it. It
+// fails if a type isn't valid Solidity.
+func (p ABIParam) CanonicalType() (string, error) {
+	return p.canonicalType()
 }
 
 func (p ABIParam) canonicalType() (string, error) {

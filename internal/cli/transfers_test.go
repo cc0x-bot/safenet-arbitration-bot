@@ -48,6 +48,8 @@ func TestTransfersErrors(t *testing.T) {
 		{[]string{"-request-file", request, "-in", "-to", "0x000000000000000000000000000000000000dEaD"}, 2, "-to only applies to transfers out of the Safe"},
 		{[]string{"-request-file", request, "-all", "-blocks", "5"}, 2, "-blocks doesn't apply with -all"},
 		{[]string{"-request-file", request, "extra"}, 2, "Usage: arbot transfers"},
+		{[]string{"-request-file", request, "-address", "0x1234"}, 2, `-address "0x1234"`},
+		{[]string{"-request-file", request, "-all", "-address", "0x000000000000000000000000000000000000dEaD"}, 2, "-all only applies to the transfers of the Safe"},
 		{[]string{"-request-file", write("no-block.json", `{"proposal": {"transaction": {"chainId": 1}}}`)}, 1, "no Safe chain ID or block"},
 		{[]string{"-request-file", write("no-chain.json", `{"proposal": {"safeBlock": 24000000}}`)}, 1, "no Safe chain ID or block"},
 		{[]string{"-request-file", filepath.Join(dir, "missing.json")}, 1, "no such file"},
@@ -505,5 +507,79 @@ func TestTransfersAllUnknownSafe(t *testing.T) {
 			!strings.Contains(stderr.String(), "-all needs the Safe Transaction Service, which doesn't know the Safe "+historySafe.String()) {
 			t.Errorf("%v: got status %d, stdout %q, stderr %q; want 1, no output, and an error about the unknown Safe", args, code, stdout.String(), stderr.String())
 		}
+	}
+}
+
+func TestTransfersAddress(t *testing.T) {
+	// Alice received tokens from the Safe and from Bob, sent some to Bob, and
+	// logged a SafeReceived event, which shows nothing for an account that may not
+	// be a Safe. Bob paid her again after the Safe block.
+	chain := &historyChain{logs: []ethrpc.Log{
+		transferLog(historySafe, historyAlice, 5, hashOf(1), 100, 0),
+		transferLog(historyBob, historyAlice, 6, hashOf(2), 110, 0),
+		transferLog(historyAlice, historyBob, 7, hashOf(3), 120, 0),
+		{
+			Address: historyAlice, Topics: []ethrpc.Hash{solabi.Event("SafeReceived(address,uint256)"), solabi.Address(historyBob)},
+			Data: solabi.Encode(uint64(9)), BlockNumber: 130, TransactionHash: hashOf(4),
+		},
+		transferLog(historyBob, historyAlice, 8, hashOf(5), 300, 0),
+	}}
+	config, request := historyFiles(t, chain.serve(t), "")
+	run := func(args ...string) []byte {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		args = append([]string{"arbot", "-config", config, "transfers", "-request-file", request, "-address", historyAlice.String()}, args...)
+		if code := Run(t.Context(), args, &stdout, &stderr); code != 0 {
+			t.Fatalf("%v: exit status %d\n%s", args, code, stderr.String())
+		}
+		return stdout.Bytes()
+	}
+	type output struct {
+		Safe      ethrpc.Address  `json:"safe"`
+		Address   *ethrpc.Address `json:"address"`
+		Direction string          `json:"direction"`
+		Transfers []struct {
+			Type   string      `json:"type"`
+			TxHash ethrpc.Hash `json:"txHash"`
+		} `json:"transfers"`
+	}
+	hashes := func(got output) []ethrpc.Hash {
+		var hashes []ethrpc.Hash
+		for _, x := range got.Transfers {
+			if x.Type != "erc20" {
+				t.Errorf("transfers -address: got a %s transfer, want only ERC-20 transfers", x.Type)
+			}
+			hashes = append(hashes, x.TxHash)
+		}
+		return hashes
+	}
+	for _, test := range []struct {
+		args []string
+		want []ethrpc.Hash
+	}{
+		{nil, []ethrpc.Hash{hashOf(3)}},
+		{[]string{"-in"}, []ethrpc.Hash{hashOf(1), hashOf(2)}},
+		{[]string{"-in", "-from", historyBob.String()}, []ethrpc.Hash{hashOf(2)}},
+	} {
+		var got output
+		if err := json.Unmarshal(run(append([]string{"-json"}, test.args...)...), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Safe != historySafe || got.Address == nil || *got.Address != historyAlice || !slices.Equal(hashes(got), test.want) {
+			t.Errorf("transfers -address %v: got %+v, want the Safe, Alice, and the transfers %v", test.args, got, test.want)
+		}
+	}
+	matchLines(t, "transfers -address -in", run("-in"),
+		`^ERC-20 transfers to `+historyAlice.String()+` on chain 1, in blocks 0 to 200$`,
+		`^110 +`+hashOf(2).String()+` +erc20 +`+historyToken.String()+` +`+historyBob.String()+` +6$`)
+	matchLines(t, "transfers -address", run(), `^ERC-20 transfers from `+historyAlice.String()+` on chain 1, in blocks 0 to 200$`)
+
+	// Without -address, the output has no address.
+	var stdout, stderr bytes.Buffer
+	if code := Run(t.Context(), []string{"arbot", "-config", config, "transfers", "-json", "-request-file", request}, &stdout, &stderr); code != 0 {
+		t.Fatalf("transfers: exit status %d\n%s", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), `"address"`) {
+		t.Errorf("transfers without -address: got %s, want no address", stdout.String())
 	}
 }

@@ -2,7 +2,10 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
 	"math/big"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -245,4 +248,98 @@ func TestSafeTransientError(t *testing.T) {
 			t.Errorf("safe %v with eth_getCode failing: got status %d, stdout %q, stderr %q; want 1 and a hint to run it again", args, code, stdout, stderr)
 		}
 	}
+}
+
+func TestSafeChain(t *testing.T) {
+	owner, other := ethrpc.Address{0: 0x0e, 19: 1}, ethrpc.Address{0: 0x0e, 19: 2}
+	mainnet := &stateNode{blocks: map[uint64]map[ethrpc.Address]stateAccount{stateSafeBlock: {stateSafe: safeAccount(1, 5, owner)}}}
+	// On Arbitrum One, whose blocks are 12 seconds apart here, the Safe's address
+	// has a Safe with other settings, which changed after block 290, and the
+	// proposal is 5 seconds after block 300.
+	arbitrum := &stateNode{chainID: 42161, blocks: map[uint64]map[ethrpc.Address]stateAccount{
+		0:   {},
+		290: {stateSafe: safeAccount(1, 0, owner)},
+		300: {stateSafe: safeAccount(2, 1, owner, other)},
+		310: {stateSafe: safeAccount(1, 2, other)},
+	}}
+	dir := t.TempDir()
+	config := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(config, fmt.Appendf(nil, `{"rpcs": {"1": %q, "42161": %q}}`, mainnet.serve(t), arbitrum.serve(t)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	request := filepath.Join(dir, "request.json")
+	data := fmt.Appendf(nil, `{"proposal": {"time": "1970-01-01T01:00:05Z", "safeBlock": %d, "transaction": {"chainId": 1, "safe": %q}}}`, stateSafeBlock, stateSafe)
+	if err := os.WriteFile(request, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(t *testing.T, args ...string) (int, string, string) {
+		t.Helper()
+		return runArbot(t, append([]string{"-config", config, "safe", "-request-file", request}, args...)...)
+	}
+	type output struct {
+		safeJSON
+		ChainID       uint64  `json:"chainId"`
+		ProposalBlock *uint64 `json:"proposalBlock"`
+	}
+	decodeOutput := func(t *testing.T, args ...string) output {
+		t.Helper()
+		code, stdout, stderr := run(t, append([]string{"-json"}, args...)...)
+		if code != 0 {
+			t.Fatalf("safe %v: got status %d, stderr %q", args, code, stderr)
+		}
+		var got output
+		if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+			t.Fatalf("decoding %q: %v", stdout, err)
+		}
+		return got
+	}
+
+	t.Run("proposal block", func(t *testing.T) {
+		got := decodeOutput(t, "-chain", "42161")
+		if got.Safe != stateSafe || got.ChainID != 42161 || got.SafeBlock != stateSafeBlock || got.ProposalBlock == nil || *got.ProposalBlock != 300 ||
+			got.Block == nil || *got.Block != 300 || got.Threshold.Int64() != 2 || len(got.Owners) != 2 {
+			t.Errorf("safe -chain 42161: got %+v, want the Arbitrum Safe's settings at block 300, the last before the proposal", got)
+		}
+		_, text, _ := run(t, "-chain", "42161")
+		if !strings.HasPrefix(text, "Safe "+stateSafe.String()+" on chain 42161, as of block 300\n") {
+			t.Errorf("safe -chain 42161: got %q, want the settings on chain 42161 as of block 300", text)
+		}
+	})
+
+	t.Run("block", func(t *testing.T) {
+		got := decodeOutput(t, "-chain", "42161", "-block", "290")
+		if got.ChainID != 42161 || got.ProposalBlock == nil || *got.ProposalBlock != 300 || got.Block == nil || *got.Block != 290 || got.Threshold.Int64() != 1 {
+			t.Errorf("safe -chain 42161 -block 290: got %+v, want the Arbitrum Safe's settings at block 290", got)
+		}
+	})
+
+	t.Run("same chain", func(t *testing.T) {
+		got := decodeOutput(t, "-chain", "1")
+		if got.ChainID != 1 || got.ProposalBlock != nil || got.Block != nil || got.Nonce.Int64() != 5 {
+			t.Errorf("safe -chain 1: got %+v, want the Safe's settings at the Safe block, as without -chain", got)
+		}
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		for _, test := range []struct {
+			args   []string
+			code   int
+			stderr string
+		}{
+			{[]string{"-chain", "42161", "-block", "301"}, 2, "-block 301 is after block 300, the last before the proposal on chain 42161"},
+			{[]string{"-chain", "42161", "-address", stateOther.String()}, 1, "isn't a Safe of a § 2.1 version at block 300: it has no code"},
+		} {
+			code, stdout, stderr := run(t, test.args...)
+			if code != test.code || stdout != "" || !strings.Contains(stderr, test.stderr) {
+				t.Errorf("safe %v: got status %d, stdout %q, stderr %q; want %d, no output, and stderr containing %q",
+					test.args, code, stdout, stderr, test.code, test.stderr)
+			}
+		}
+		// A request without the proposal's time can't be read on another chain.
+		_, plain := stateFiles(t, mainnet.serve(t))
+		code, stdout, stderr := runArbot(t, "-config", config, "safe", "-request-file", plain, "-chain", "42161")
+		if code != 1 || stdout != "" || !strings.Contains(stderr, "-chain needs the proposal's time") {
+			t.Errorf("safe -chain without the proposal's time: got status %d, stdout %q, stderr %q", code, stdout, stderr)
+		}
+	})
 }

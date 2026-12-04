@@ -18,8 +18,11 @@ import (
 
 // transfersReport is the JSON output of `arbot transfers`.
 type transfersReport struct {
-	Safe    ethrpc.Address `json:"safe"`
-	ChainID uint64         `json:"chainId"`
+	Safe ethrpc.Address `json:"safe"`
+	// Address is the other account that -address lists the transfers of instead of
+	// the Safe's, and is left out without it.
+	Address *ethrpc.Address `json:"address,omitempty"`
+	ChainID uint64          `json:"chainId"`
 	// FromBlock and ToBlock are the blocks scanned, both included. ToBlock is the
 	// request's Safe block. FromBlock is left out with -all, which reads the blocks
 	// that the service names rather than a range.
@@ -80,6 +83,7 @@ func transfers(ctx context.Context, e *env, args []string) error {
 	fromFlag := flags.String("from", "", "with -in, only list transfers from this `address`")
 	toFlag := flags.String("to", "", "without -in, only list transfers to this `address`")
 	blocks := flags.Uint64("blocks", defaultScanBlocks, "scan this number of blocks up to the request's Safe block")
+	addressValue := flags.String("address", "", "list the ERC-20 transfers of the account at `address` on the Safe's chain instead of the Safe's")
 	all := flags.Bool("all", false, "read the blocks up to the request's Safe block that have transfers that the Safe Transaction Service lists, instead of scanning the last -blocks blocks")
 	flags.Usage = func() {
 		fmt.Fprintf(flags.Output(), "Usage: %s transfers [flags] -request-file <path>\n\n", e.progname)
@@ -107,6 +111,10 @@ func transfers(ctx context.Context, e *env, args []string) error {
 		fmt.Fprintf(flags.Output(), "one is missing. It asks the service only for the transfers of the direction, sender or recipient, and\n")
 		fmt.Fprintf(flags.Output(), "kinds listed, and fails if it lists more than 100,000 of them, such as spam transfers into the Safe\n")
 		fmt.Fprintf(flags.Output(), "with -in, or more at one time than it lists at once, or doesn't know the Safe.\n\n")
+		fmt.Fprintf(flags.Output(), "With -address, it lists the ERC-20 transfers of another account on the Safe's chain instead, such as\n")
+		fmt.Fprintf(flags.Output(), "a recipient of the transaction, out of it, or with -in, into it, in the same range, to show the\n")
+		fmt.Fprintf(flags.Output(), "account's history before the proposal, such as whether a contract that the transaction calls has\n")
+		fmt.Fprintf(flags.Output(), "paid it before, with -in and -from. Native transfers aren't listed for it, and -all doesn't apply.\n\n")
 		flags.PrintDefaults()
 	}
 	if err := parse(flags, args, 0); err != nil {
@@ -117,6 +125,13 @@ func transfers(ctx context.Context, e *env, args []string) error {
 	}
 	if !*in && *fromFlag != "" {
 		return usageError("-from only applies to transfers into the Safe, with -in")
+	}
+	if *all && *addressValue != "" {
+		return usageError("-all only applies to the transfers of the Safe, without -address")
+	}
+	address, err := addressFlag("address", *addressValue)
+	if err != nil {
+		return err
 	}
 	from, err := addressFlag("from", *fromFlag)
 	if err != nil {
@@ -131,7 +146,12 @@ func transfers(ctx context.Context, e *env, args []string) error {
 	if err != nil {
 		return err
 	}
-	report := transfersReport{Safe: ref.Safe, ChainID: ref.ChainID, FromBlock: fromBlock, ToBlock: ref.SafeBlock, From: from, To: to, Transfers: []transfer{}}
+	report := transfersReport{Safe: ref.Safe, Address: address, ChainID: ref.ChainID, FromBlock: fromBlock, ToBlock: ref.SafeBlock, From: from, To: to, Transfers: []transfer{}}
+	// account is the account whose transfers are listed.
+	account := ref.Safe
+	if address != nil {
+		account = *address
+	}
 	report.Direction = "out"
 	if *in {
 		report.Direction = "in"
@@ -140,9 +160,15 @@ func transfers(ctx context.Context, e *env, args []string) error {
 	read := func(first, last uint64) error {
 		var tokens []erc20.Transfer
 		var err error
-		if *in {
-			if tokens, err = erc20.TransfersTo(ctx, ref.eth, ref.Safe, from, ethrpc.BlockNumber(first), ethrpc.BlockNumber(last)); err != nil {
+		switch {
+		case *in:
+			if tokens, err = erc20.TransfersTo(ctx, ref.eth, account, from, ethrpc.BlockNumber(first), ethrpc.BlockNumber(last)); err != nil {
 				return err
+			}
+			// A SafeReceived event shows a native transfer only into a Safe, so it is read
+			// for the request's Safe alone.
+			if address != nil {
+				break
 			}
 			received, err := native.ReceivedBy(ctx, ref.eth, ref.Safe, from, ethrpc.BlockNumber(first), ethrpc.BlockNumber(last))
 			if err != nil {
@@ -153,8 +179,10 @@ func transfers(ctx context.Context, e *env, args []string) error {
 					Type: "native", Block: t.Block, TxHash: t.TxHash, LogIndex: t.LogIndex, From: t.From, To: t.To, Value: t.Value,
 				})
 			}
-		} else if tokens, err = erc20.TransfersFrom(ctx, ref.eth, ref.Safe, to, ethrpc.BlockNumber(first), ethrpc.BlockNumber(last)); err != nil {
-			return err
+		default:
+			if tokens, err = erc20.TransfersFrom(ctx, ref.eth, account, to, ethrpc.BlockNumber(first), ethrpc.BlockNumber(last)); err != nil {
+				return err
+			}
 		}
 		for _, t := range tokens {
 			report.Transfers = append(report.Transfers, transfer{
@@ -249,12 +277,16 @@ func transfers(ctx context.Context, e *env, args []string) error {
 		blockRange = fmt.Sprintf("in blocks %d to %d", *report.FromBlock, report.ToBlock)
 	}
 	if *in {
-		fmt.Fprintf(e.stdout, "Transfers to %s on chain %d, %s", report.Safe, report.ChainID, blockRange)
+		kind := "Transfers"
+		if address != nil {
+			kind = "ERC-20 transfers"
+		}
+		fmt.Fprintf(e.stdout, "%s to %s on chain %d, %s", kind, account, report.ChainID, blockRange)
 		if from != nil {
 			fmt.Fprintf(e.stdout, ", from %s", from)
 		}
 	} else {
-		fmt.Fprintf(e.stdout, "ERC-20 transfers from %s on chain %d, %s", report.Safe, report.ChainID, blockRange)
+		fmt.Fprintf(e.stdout, "ERC-20 transfers from %s on chain %d, %s", account, report.ChainID, blockRange)
 		if to != nil {
 			fmt.Fprintf(e.stdout, ", to %s", to)
 		}

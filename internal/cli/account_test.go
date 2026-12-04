@@ -5,11 +5,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -43,12 +45,15 @@ type stateAccount struct {
 	calls map[string]ethrpc.Bytes
 }
 
-// stateNode is a fake node for Ethereum Mainnet with the accounts of each
-// block, which fails every request but eth_chainId with HTTP status 500 if
-// overloaded, as an overloaded node does, or only the requests of the method or
-// eth_call selector failing.
+// stateNode is a fake node for Ethereum Mainnet, or the chain with chainID if
+// it isn't zero, with the accounts of each block, which fails every request but
+// eth_chainId with HTTP status 500 if overloaded, as an overloaded node does,
+// or only the requests of the method or eth_call selector failing. Its latest
+// block is the last of blocks, and each block's timestamp is 12 seconds a
+// block.
 type stateNode struct {
 	blocks     map[uint64]map[ethrpc.Address]stateAccount
+	chainID    uint64
 	overloaded bool
 	failing    string
 }
@@ -64,12 +69,24 @@ func (n *stateNode) serve(t *testing.T) string {
 		json.NewDecoder(r.Body).Decode(&req)
 		res := map[string]any{"jsonrpc": "2.0", "id": req.ID}
 		if req.Method == "eth_chainId" {
-			res["result"] = "0x1"
+			res["result"] = ethrpc.Quantity(max(n.chainID, 1))
 			json.NewEncoder(w).Encode(res)
 			return
 		}
 		if n.overloaded {
 			http.Error(w, "overloaded", http.StatusInternalServerError)
+			return
+		}
+		switch req.Method {
+		case "eth_blockNumber":
+			res["result"] = ethrpc.BlockNumber(slices.Max(slices.Collect(maps.Keys(n.blocks))))
+			json.NewEncoder(w).Encode(res)
+			return
+		case "eth_getBlockByNumber":
+			var number ethrpc.BlockNumber
+			json.Unmarshal(req.Params[0], &number)
+			res["result"] = ethrpc.Block{Number: number, Hash: ethrpc.Hash{0: 0xb1, 31: byte(number)}, Timestamp: ethrpc.Quantity(number * 12)}
+			json.NewEncoder(w).Encode(res)
 			return
 		}
 		var address ethrpc.Address
