@@ -69,19 +69,11 @@ func safeCommand(ctx context.Context, e *env, args []string) error {
 	report := safeReport{Safe: safe.Safe, ChainID: safe.ChainID, SafeBlock: safe.SafeBlock}
 	// eth and last are the chain that the settings are read on, and the last block
 	// that they can be read as of.
-	eth, last := safe.eth, safe.SafeBlock
-	if isSet(flags, "chain") && *chainFlag != safe.ChainID {
-		if safe.Time.IsZero() {
-			return fmt.Errorf("-chain needs the proposal's time, which the request in %s doesn't have", *requestFile)
-		}
-		if eth, err = ethrpc.NewDialer(e.cfg.RPCs)(ctx, *chainFlag); err != nil {
-			return err
-		}
-		b, err := eth.SearchBlock(ctx, safe.Time)
-		if err != nil {
-			return fmt.Errorf("chain %d: %w", *chainFlag, err)
-		}
-		last = uint64(b.Number)
+	eth, last, other, err := safe.onChain(ctx, e, *chainFlag)
+	if err != nil {
+		return err
+	}
+	if other {
 		report.ChainID, report.ProposalBlock = *chainFlag, &last
 	}
 	if *blockFlag > last {

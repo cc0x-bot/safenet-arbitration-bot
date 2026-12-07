@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"time"
@@ -56,6 +57,27 @@ func openSafe(ctx context.Context, e *env, requestFile string) (*safeRef, error)
 		return nil, err
 	}
 	return s, nil
+}
+
+// onChain returns a client of the chain with ID chain and the last block on it
+// that a command can read as of the proposal: the Safe's chain and the Safe
+// block if chain is 0 or the Safe's own, and otherwise the last block before
+// the proposal's time on that chain, with other set.
+func (s *safeRef) onChain(ctx context.Context, e *env, chain uint64) (eth *ethrpc.Client, last uint64, other bool, err error) {
+	if chain == 0 || chain == s.ChainID {
+		return s.eth, s.SafeBlock, false, nil
+	}
+	if s.Time.IsZero() {
+		return nil, 0, false, errors.New("-chain needs the proposal's time, which the request doesn't have")
+	}
+	if eth, err = ethrpc.NewDialer(e.cfg.RPCs)(ctx, chain); err != nil {
+		return nil, 0, false, err
+	}
+	b, err := eth.SearchBlock(ctx, s.Time)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("chain %d: %w", chain, err)
+	}
+	return eth, uint64(b.Number), true, nil
 }
 
 // scan is a range of a Safe's history that a command reads, as of the proposal

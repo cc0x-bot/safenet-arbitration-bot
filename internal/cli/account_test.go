@@ -324,3 +324,72 @@ func TestAccountTransientError(t *testing.T) {
 		t.Errorf("account of a token without decimals whose allowance fails: got status %d, stdout %q, stderr %q; want 1 and a hint to run it again", code, stdout, stderr)
 	}
 }
+
+func TestMinimalProxy(t *testing.T) {
+	implementation := ethrpc.Address{0: 0xd5, 19: 0xd6}
+	code := slices.Concat(minimalProxyPrefix, implementation[:], minimalProxySuffix)
+	if got := minimalProxy(code); got == nil || *got != implementation {
+		t.Errorf("minimalProxy of a clone: got %v, want %s", got, implementation)
+	}
+	other := slices.Clone(code)
+	other[len(other)-1] = 0
+	for _, c := range [][]byte{nil, code[:44], other} {
+		if got := minimalProxy(c); got != nil {
+			t.Errorf("minimalProxy(%x): got %s, want nil", c, got)
+		}
+	}
+}
+
+func TestAccountChain(t *testing.T) {
+	// On Arbitrum One, a module at the Safe's address is a minimal proxy, and the
+	// proposal is 5 seconds after block 300.
+	module := ethrpc.Address{0: 0xdc, 19: 1}
+	implementation := ethrpc.Address{0: 0xd5, 19: 0xd6}
+	clone := ethrpc.Bytes(slices.Concat(minimalProxyPrefix, implementation[:], minimalProxySuffix))
+	mainnet := &stateNode{blocks: map[uint64]map[ethrpc.Address]stateAccount{stateSafeBlock: {}}}
+	arbitrum := &stateNode{chainID: 42161, blocks: map[uint64]map[ethrpc.Address]stateAccount{
+		0:   {},
+		290: {},
+		300: {module: {code: clone, nonce: 1}},
+		310: {},
+	}}
+	dir := t.TempDir()
+	config := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(config, fmt.Appendf(nil, `{"rpcs": {"1": %q, "42161": %q}}`, mainnet.serve(t), arbitrum.serve(t)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	request := filepath.Join(dir, "request.json")
+	data := fmt.Appendf(nil, `{"proposal": {"time": "1970-01-01T01:00:05Z", "safeBlock": %d, "transaction": {"chainId": 1, "safe": %q}}}`, stateSafeBlock, stateSafe)
+	if err := os.WriteFile(request, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, stdout, stderr := runArbot(t, "-config", config, "account", "-json", "-chain", "42161", "-request-file", request, module.String())
+	if code != 0 {
+		t.Fatalf("account -chain 42161: got status %d, stderr %q", code, stderr)
+	}
+	var got struct {
+		ChainID        uint64          `json:"chainId"`
+		SafeBlock      uint64          `json:"safeBlock"`
+		Block          uint64          `json:"block"`
+		ProposalBlock  *uint64         `json:"proposalBlock"`
+		CodeSize       int             `json:"codeSize"`
+		Implementation *ethrpc.Address `json:"implementation"`
+		Nonce          uint64          `json:"nonce"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+		t.Fatalf("decoding %q: %v", stdout, err)
+	}
+	if got.ChainID != 42161 || got.SafeBlock != stateSafeBlock || got.Block != 300 || got.ProposalBlock == nil || *got.ProposalBlock != 300 ||
+		got.CodeSize != 45 || got.Implementation == nil || *got.Implementation != implementation || got.Nonce != 1 {
+		t.Errorf("account -chain 42161: got %+v, want the clone at block 300", got)
+	}
+	_, text, _ := runArbot(t, "-config", config, "account", "-chain", "42161", "-request-file", request, module.String())
+	if !strings.Contains(text, "on chain 42161, as of block 300\n") || !strings.Contains(text, "EIP-1167 minimal proxy of "+implementation.String()) {
+		t.Errorf("account -chain 42161: got %q, want the clone and its implementation", text)
+	}
+	if code, _, stderr := runArbot(t, "-config", config, "account", "-chain", "42161", "-block", "301", "-request-file", request, module.String()); code != 2 ||
+		!strings.Contains(stderr, "the last before the proposal on chain 42161") {
+		t.Errorf("account -chain 42161 -block 301: got status %d, stderr %q, want a usage error", code, stderr)
+	}
+}

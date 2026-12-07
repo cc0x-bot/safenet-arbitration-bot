@@ -15,6 +15,11 @@ import (
 type signaturesReport struct {
 	ChainID   uint64 `json:"chainId"`
 	SafeBlock uint64 `json:"safeBlock"`
+	// Block and ProposalBlock are the last block before the proposal's time on the
+	// chain that -chain names, which the contract is read as of, and are left out
+	// without it. ChainID is then that chain's ID.
+	Block         *uint64 `json:"block,omitempty"`
+	ProposalBlock *uint64 `json:"proposalBlock,omitempty"`
 	*signatures.Report
 }
 
@@ -24,6 +29,7 @@ func signaturesCommand(ctx context.Context, e *env, args []string) error {
 	flags := e.flagSet("signatures")
 	asJSON := flags.Bool("json", false, "write the functions as JSON")
 	requestFile := flags.String("request-file", "", "read the Safe's chain and block from the request in the JSON file at `path`, as written by arbot info -json")
+	chainFlag := flags.Uint64("chain", 0, "look up the contract on the chain with this `ID` instead of the Safe's chain, as of the last block before the proposal's time on it")
 	flags.Usage = func() {
 		out := flags.Output()
 		fmt.Fprintf(out, "Usage: %s signatures [flags] -request-file <path> <address>\n\n", e.progname)
@@ -39,7 +45,10 @@ func signaturesCommand(ctx context.Context, e *env, args []string) error {
 		fmt.Fprintf(out, "fallback function, and a call with no data runs the receive function, or else the fallback function.\n")
 		fmt.Fprintf(out, "Without the function that it runs, the call reverts. A proxy's ABI has only the proxy's own\n")
 		fmt.Fprintf(out, "functions, and its fallback function delegates the other calls to its implementation, such as a\n")
-		fmt.Fprintf(out, "Safe's singleton, which arbot safe shows.\n\n")
+		fmt.Fprintf(out, "Safe's singleton, which arbot safe shows, or the implementation of an EIP-1167 minimal proxy, which\n")
+		fmt.Fprintf(out, "arbot account shows.\n\n")
+		fmt.Fprintf(out, "With -chain, it looks up the contract at the address on another chain instead, as of the last block\n")
+		fmt.Fprintf(out, "on that chain before the proposal's time.\n\n")
 		fmt.Fprintf(out, "Flags must come before the address.\n\n")
 		flags.PrintDefaults()
 	}
@@ -55,20 +64,28 @@ func signaturesCommand(ctx context.Context, e *env, args []string) error {
 		return err
 	}
 
-	code, err := safe.eth.GetCode(ctx, address, ethrpc.BlockNumber(safe.SafeBlock))
+	eth, last, other, err := safe.onChain(ctx, e, *chainFlag)
+	if err != nil {
+		return err
+	}
+	code, err := eth.GetCode(ctx, address, ethrpc.BlockNumber(last))
 	if err != nil {
 		return err
 	}
 	repo := sourcify.NewClient(cmp.Or(e.cfg.Sourcify, sourcify.DefaultURL))
-	report, err := signatures.Lookup(ctx, repo, safe.ChainID, address, code)
+	report, err := signatures.Lookup(ctx, repo, eth.ChainID(), address, code)
 	if err != nil {
 		return err
 	}
 
 	if *asJSON {
-		return writeJSON(e.stdout, signaturesReport{ChainID: safe.ChainID, SafeBlock: safe.SafeBlock, Report: report})
+		out := signaturesReport{ChainID: eth.ChainID(), SafeBlock: safe.SafeBlock, Report: report}
+		if other {
+			out.Block, out.ProposalBlock = &last, &last
+		}
+		return writeJSON(e.stdout, out)
 	}
-	writeLookup(e, safe.ChainID, safe.SafeBlock, report.Lookup)
+	writeLookup(e, eth.ChainID(), last, report.Lookup)
 	if report.Status != sourcify.Verified {
 		return nil
 	}
