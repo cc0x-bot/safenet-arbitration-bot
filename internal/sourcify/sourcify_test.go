@@ -62,7 +62,7 @@ func TestContract(t *testing.T) {
 		Compiler:     "0.7.6+commit.7338295f",
 		ABI: []solabi.ABIEntry{
 			{Type: "constructor", Inputs: []solabi.ABIParam{{Name: "x", Type: "address"}}, StateMutability: "nonpayable"},
-			{Type: "function", Name: "f", Inputs: []solabi.ABIParam{{Name: "a", Type: "uint256"}}, StateMutability: "view"},
+			{Type: "function", Name: "f", Inputs: []solabi.ABIParam{{Name: "a", Type: "uint256"}}, Outputs: []solabi.ABIParam{}, StateMutability: "view"},
 			{Type: "fallback", StateMutability: "payable"},
 		},
 		// The sources are in the order of their paths.
